@@ -180,3 +180,37 @@ func TestExpandedModifiedValue(t *testing.T) {
 
 	diff.TestString(t, strings.TrimSuffix(string(actual), "\n"), expandedModifiedExpect)
 }
+
+type Preview struct {
+	SSH struct {
+		Keys []string `json:"keys,omitempty"`
+		Port int      `json:"port,omitempty"`
+	} `json:"ssh"`
+}
+
+type PreviewSchema struct {
+	Name    string  `json:"name"`
+	Https   bool    `json:"https,omitempty"`
+	Preview Preview `json:"preview"`
+}
+
+func TestPatchMissingParents(t *testing.T) {
+	is := is.New(t)
+	inputs := []string{
+		"{\n  // Application name\n  \"name\": \"app\"\n}",
+		"{\n  // Application name\n  \"name\": \"app\",\n  \"preview\": null\n}",
+	}
+	for _, input := range inputs {
+		var schema PreviewSchema
+		is.NoErr(jsonc.Unmarshal([]byte(input), &schema))
+		schema.Https = true
+		schema.Preview.SSH.Keys = []string{"ssh-ed25519 AAAA"}
+		schema.Preview.SSH.Port = 22
+		actual, err := jsonc.Patch([]byte(input), schema)
+		is.NoErr(err)
+		var result PreviewSchema
+		is.NoErr(jsonc.Unmarshal(actual, &result))
+		is.Equal(result, schema)
+		is.True(strings.Contains(string(actual), "// Application name"))
+	}
+}

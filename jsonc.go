@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/snorwin/jsonpatch"
 )
@@ -78,14 +79,18 @@ func Patch[JSON any](prev []byte, next JSON) ([]byte, error) {
 		return nil, err
 	}
 
-	// Apply the patches to the JSON if there are any
-	if patches.Len() > 0 {
-		indentedPatch, err := json.MarshalIndent(patches.List(), "", "  ")
-		if err != nil {
-			return nil, err
+	// Patch the original JSON with the new JSON
+	for _, patch := range patches.List() {
+		if patch.Operation == "add" || patch.Operation == "replace" {
+			if err := addParents(&huValue, parentPointer(patch.Path)); err != nil {
+				return nil, err
+			}
+			// The file may leave out a field the struct has
+			if patch.Operation == "replace" && huValue.Find(patch.Path) == nil {
+				patch.Operation = "add"
+			}
 		}
-		// Patch the original JSON with the new JSON
-		if err := huValue.Patch(indentedPatch); err != nil {
+		if err := applyPatch(&huValue, patch); err != nil {
 			return nil, err
 		}
 	}
@@ -95,6 +100,27 @@ func Patch[JSON any](prev []byte, next JSON) ([]byte, error) {
 
 	// Return the modified JSONC as bytes
 	return []byte(huValue.String()), nil
+}
+
+// addParents adds the objects along ptr that the file leaves out or sets to
+// null as {}, like mkdir -p. The patches come from diffing structs, which have
+// every field, so they can set a value inside an object the file doesn't have.
+func addParents(value *Value, ptr string) error {
+	if ptr == "" {
+		return nil
+	}
+	if parent := value.Find(ptr); parent != nil && parent.Value.Kind() != 'n' {
+		return nil
+	}
+	if err := addParents(value, parentPointer(ptr)); err != nil {
+		return err
+	}
+	return applyPatch(value, jsonpatch.JSONPatch{Operation: "add", Path: ptr, Value: json.RawMessage("{}")})
+}
+
+// parentPointer returns the JSON pointer to the parent of ptr
+func parentPointer(ptr string) string {
+	return ptr[:max(strings.LastIndexByte(ptr, '/'), 0)]
 }
 
 // PatchExpanded modifies the original expanded jsonc data with the changes,
