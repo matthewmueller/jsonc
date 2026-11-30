@@ -1,3 +1,7 @@
+# 0.3.5 / 2026-11-29
+
+- fix: `Patch` and `WriteFile` no longer fail with `value not found` when the file leaves out a field or parent object the struct sets. Missing or `null` parents are created as `{}`, like `mkdir -p`.
+
 # 0.3.4 / 2026-05-30
 
 - switch to passing in schema to allow for defaults to be provided upfront
