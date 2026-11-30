@@ -10,6 +10,7 @@ import (
 	"github.com/matryer/is"
 	"github.com/matthewmueller/diff"
 	"github.com/matthewmueller/jsonc"
+	"github.com/snorwin/jsonpatch"
 )
 
 const input = `// This is a schema file. It defines the server configuration for your project.
@@ -213,4 +214,32 @@ func TestPatchMissingParents(t *testing.T) {
 		is.Equal(result, schema)
 		is.True(strings.Contains(string(actual), "// Application name"))
 	}
+}
+
+// ApplyPatches lets callers diff against their own baseline, like one with
+// defaults the file leaves out, so the defaults aren't written to the file.
+func TestApplyPatchesBaseline(t *testing.T) {
+	is := is.New(t)
+	input := "{\n  // Application name\n  \"name\": \"app\"\n}"
+	old := PreviewSchema{Name: "app"}
+	old.Preview.SSH.Port = 22 // default
+	next := old
+	next.Preview.SSH.Keys = []string{"ssh-ed25519 AAAA"}
+	patches, err := jsonpatch.CreateJSONPatch(next, old)
+	is.NoErr(err)
+	value, err := jsonc.Parse([]byte(input))
+	is.NoErr(err)
+	is.NoErr(value.ApplyPatches(patches))
+	value.Format()
+	diff.TestString(t, strings.TrimSuffix(value.String(), "\n"), `{
+  // Application name
+  "name": "app",
+  "preview": {
+    "ssh": {
+      "keys": [
+        "ssh-ed25519 AAAA"
+      ]
+    }
+  }
+}`)
 }

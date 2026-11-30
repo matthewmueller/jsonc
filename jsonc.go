@@ -80,19 +80,8 @@ func Patch[JSON any](prev []byte, next JSON) ([]byte, error) {
 	}
 
 	// Patch the original JSON with the new JSON
-	for _, patch := range patches.List() {
-		if patch.Operation == "add" || patch.Operation == "replace" {
-			if err := addParents(&huValue, parentPointer(patch.Path)); err != nil {
-				return nil, err
-			}
-			// The file may leave out a field the struct has
-			if patch.Operation == "replace" && huValue.Find(patch.Path) == nil {
-				patch.Operation = "add"
-			}
-		}
-		if err := applyPatch(&huValue, patch); err != nil {
-			return nil, err
-		}
+	if err := huValue.ApplyPatches(patches); err != nil {
+		return nil, err
 	}
 
 	// Format the patched JSONC value
@@ -102,25 +91,42 @@ func Patch[JSON any](prev []byte, next JSON) ([]byte, error) {
 	return []byte(huValue.String()), nil
 }
 
-// addParents adds the objects along ptr that the file leaves out or sets to
-// null as {}, like mkdir -p. The patches come from diffing structs, which have
-// every field, so they can set a value inside an object the file doesn't have.
-func addParents(value *Value, ptr string) error {
-	if ptr == "" {
-		return nil
+// ApplyPatches applies patches made by diffing structs, like with
+// jsonpatch.CreateJSONPatch. Structs have every field but the file may leave
+// some out, so unlike Patch, it adds the parent objects the file leaves out or
+// sets to null, and adds the fields that a replace expects.
+func (v *Value) ApplyPatches(patches Patches) error {
+	for _, patch := range patches.List() {
+		if patch.Operation == "add" || patch.Operation == "replace" {
+			patch = nest(v, patch)
+			if patch.Operation == "replace" && v.Find(patch.Path) == nil {
+				patch.Operation = "add"
+			}
+		}
+		if err := applyPatch(v, patch); err != nil {
+			return err
+		}
 	}
-	if parent := value.Find(ptr); parent != nil && parent.Value.Kind() != 'n' {
-		return nil
-	}
-	if err := addParents(value, parentPointer(ptr)); err != nil {
-		return err
-	}
-	return applyPatch(value, jsonpatch.JSONPatch{Operation: "add", Path: ptr, Value: json.RawMessage("{}")})
+	return nil
 }
 
-// parentPointer returns the JSON pointer to the parent of ptr
-func parentPointer(ptr string) string {
-	return ptr[:max(strings.LastIndexByte(ptr, '/'), 0)]
+// unescaper unescapes a JSON pointer segment (see RFC 6901)
+var unescaper = strings.NewReplacer("~1", "/", "~0", "~")
+
+// nest turns a patch inside objects that are missing or null into one that
+// adds the outermost of them, with the patch value nested inside, so the
+// object is formatted like the rest of the file
+func nest(v *Value, patch jsonpatch.JSONPatch) jsonpatch.JSONPatch {
+	for patch.Path != "" {
+		i := strings.LastIndexByte(patch.Path, '/')
+		parent := patch.Path[:i]
+		if value := v.Find(parent); value != nil && value.Value.Kind() != 'n' {
+			break
+		}
+		name := unescaper.Replace(patch.Path[i+1:])
+		patch = jsonpatch.JSONPatch{Operation: "add", Path: parent, Value: map[string]any{name: patch.Value}}
+	}
+	return patch
 }
 
 // PatchExpanded modifies the original expanded jsonc data with the changes,
