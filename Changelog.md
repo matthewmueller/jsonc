@@ -1,3 +1,14 @@
+# 0.4.0 / 2026-11-29
+
+- add: `Value.ApplyPatches` to apply patches you diffed against your own baseline, like one with defaults, with the same missing-field handling as `Patch`
+
+  ```go
+  patches, _ := jsonpatch.CreateJSONPatch(next, old)
+  value.ApplyPatches(patches)
+  ```
+
+- fix: objects `Patch` adds for missing parents are formatted across lines like the rest of the file, instead of on one line
+
 # 0.3.5 / 2026-11-29
 
 - fix: `Patch` and `WriteFile` no longer fail with `value not found` when the file leaves out a field or parent object the struct sets. Missing or `null` parents are created as `{}`, like `mkdir -p`.
