@@ -1,3 +1,15 @@
+# 0.5.0 / 2026-12-21
+
+- add: `Expand` and `(*Value).Expand` to expand environment variables inside JSON string literals (both object keys and values) with JSON escaping while leaving comments and formatting untouched
+
+  ```go
+  expanded, err := jsonc.Expand(data, os.Getenv)
+  err = jsonc.Unmarshal(expanded, &cfg)
+  ```
+
+- **BREAKING:** `PatchExpanded` now takes `expander func(key string) string` instead of `reverts *Patches`, and `UnmarshalExpanded` has been removed. Unchanged expanded fields (including `encoding.TextUnmarshaler` fields) preserve their placeholders automatically.
+- fix: expanded values containing quotes, backslashes, newlines, or control characters no longer break JSON parsing or `//` comments
+
 # 0.4.0 / 2026-11-29
 
 - add: `Value.ApplyPatches` to apply patches you diffed against your own baseline, like one with defaults, with the same missing-field handling as `Patch`
