@@ -38,57 +38,78 @@ func Unmarshal(data []byte, out any) error {
 	return nil
 }
 
-// UnmarshalExpanded JSONC data into the given structure, expanding
-// any environment variables using the provided expander function. It also
-// returns conditional JSON patches that can revert expanded values back to their
-// original placeholders when PatchExpanded writes the data back.
-func UnmarshalExpanded[JSON any](data []byte, out JSON, expander func(key string) string) (reverts *Patches, err error) {
-	var unexpanded JSON
-	if err := Unmarshal(data, &unexpanded); err != nil {
-		return nil, err
-	}
-	expanded := os.Expand(string(data), expander)
-	if err := Unmarshal([]byte(expanded), &out); err != nil {
-		return nil, fmt.Errorf("jsonc: failed to unmarshal expanded data: %w", err)
-	}
-	patches, err := jsonpatch.CreateJSONPatch(unexpanded, out, jsonpatch.WithHandler(maybeRevertHandler{}))
+// Expand expands environment variables inside JSON string literals (both object
+// keys and values) using expander, escaping expanded values so the result stays
+// valid JSONC. Comments, formatting, and non-string values are preserved.
+func Expand(data []byte, expander func(key string) string) ([]byte, error) {
+	ast, err := Parse(data)
 	if err != nil {
 		return nil, err
 	}
-	return &patches, nil
+	ast.Expand(expander)
+	return ast.Pack(), nil
+}
+
+// Expand expands environment variables inside JSON string literals (both object
+// keys and values) in place using expander, escaping expanded values so they
+// remain valid JSON.
+func (v *Value) Expand(expander func(key string) string) {
+	v.expand(expander)
+	v.UpdateOffsets()
+}
+
+func (v *Value) expand(expander func(key string) string) {
+	switch val := v.Value.(type) {
+	case Literal:
+		if val.Kind() != '"' || bytes.IndexByte(val, '$') < 0 {
+			return
+		}
+		s := val.String()
+		if expanded := os.Expand(s, expander); expanded != s {
+			v.Value = String(expanded)
+		}
+	case composite:
+		for child := range val.allValues() {
+			child.expand(expander)
+		}
+	}
 }
 
 // Patch modifies the original jsonc data with the changes, preserving comments
 // and formatting.
 func Patch[JSON any](prev []byte, next JSON) ([]byte, error) {
-	// Parse the original JSONC file
+	return patch(prev, prev, next)
+}
+
+// PatchExpanded modifies the original jsonc data with changes from an expanded
+// struct, preserving placeholders for unchanged fields along with comments and
+// formatting.
+func PatchExpanded[JSON any](prev []byte, next JSON, expander func(key string) string) ([]byte, error) {
+	expanded, err := Expand(prev, expander)
+	if err != nil {
+		return nil, err
+	}
+	return patch(prev, expanded, next)
+}
+
+func patch[JSON any](prev, baseline []byte, next JSON) ([]byte, error) {
 	huValue, err := Parse(prev)
 	if err != nil {
 		return nil, err
 	}
-
-	// Unmarshal jsonc into json
 	var old JSON
-	if err := Unmarshal(prev, &old); err != nil {
+	if err := Unmarshal(baseline, &old); err != nil {
 		return nil, err
 	}
-
-	// Create the JSON patch between the old and new schema
 	patches, err := jsonpatch.CreateJSONPatch(next, old)
 	if err != nil {
 		return nil, err
 	}
-
-	// Patch the original JSON with the new JSON
 	if err := huValue.ApplyPatches(patches); err != nil {
 		return nil, err
 	}
-
-	// Format the patched JSONC value
 	huValue.Format()
-
-	// Return the modified JSONC as bytes
-	return []byte(huValue.String()), nil
+	return huValue.Pack(), nil
 }
 
 // ApplyPatches applies patches made by diffing structs, like with
@@ -103,7 +124,11 @@ func (v *Value) ApplyPatches(patches Patches) error {
 				patch.Operation = "add"
 			}
 		}
-		if err := applyPatch(v, patch); err != nil {
+		patchData, err := json.MarshalIndent([]jsonpatch.JSONPatch{patch}, "", "  ")
+		if err != nil {
+			return err
+		}
+		if err := v.Patch(patchData); err != nil {
 			return err
 		}
 	}
@@ -129,80 +154,6 @@ func nest(v *Value, patch jsonpatch.JSONPatch) jsonpatch.JSONPatch {
 	return patch
 }
 
-// PatchExpanded modifies the original expanded jsonc data with the changes,
-// reverting any expansions made previously, and preserving comments and
-// formatting.
-func PatchExpanded[JSON any](prev []byte, next JSON, reverts *Patches) ([]byte, error) {
-	// Apply the original patches to bring the schema back to the unexpanded state
-	if reverts.Len() > 0 {
-		nextData, err := json.Marshal(next)
-		if err != nil {
-			return nil, err
-		}
-		nextValue, err := Parse(nextData)
-		if err != nil {
-			return nil, err
-		}
-		if err := patchConditionalReverts(&nextValue, reverts); err != nil {
-			return nil, err
-		}
-		// Unmarshal the patched JSON back into the next
-		if err := json.Unmarshal([]byte(nextValue.String()), &next); err != nil {
-			return nil, err
-		}
-	}
-	return Patch(prev, next)
-}
-
-func patchConditionalReverts(nextValue *Value, reverts *Patches) error {
-	patches := reverts.List()
-	for i := 0; i < len(patches); i++ {
-		patch := patches[i]
-		if patch.Operation == "test" {
-			// A failed test means the caller changed the expanded value, so
-			// skip the following revert and leave the caller's value intact.
-			ok, err := testPatch(nextValue, patch)
-			if err != nil {
-				return err
-			}
-			i++
-			if ok {
-				if err := applyPatch(nextValue, patches[i]); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		if err := applyPatch(nextValue, patch); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func testPatch(value *Value, patch jsonpatch.JSONPatch) (bool, error) {
-	patchData, err := marshalPatch(patch)
-	if err != nil {
-		return false, err
-	}
-	if err := value.Patch(patchData); err != nil {
-		return false, nil
-	}
-	return true, nil
-}
-
-func applyPatch(value *Value, patch jsonpatch.JSONPatch) error {
-	patchData, err := marshalPatch(patch)
-	if err != nil {
-		return err
-	}
-	return value.Patch(patchData)
-}
-
-func marshalPatch(patch jsonpatch.JSONPatch) ([]byte, error) {
-	return json.MarshalIndent([]jsonpatch.JSONPatch{patch}, "", "  ")
-}
-
 // WriteFile writes the JSONC representation of data to the given path,
 // preserving comments and formatting if the file already exists.
 func WriteFile[JSON any](path string, data JSON) error {
@@ -222,30 +173,4 @@ func WriteFile[JSON any](path string, data JSON) error {
 		return err
 	}
 	return os.WriteFile(path, patched, 0644)
-}
-
-type maybeRevertHandler struct{}
-
-func (maybeRevertHandler) Add(pointer jsonpatch.JSONPointer, value any) []jsonpatch.JSONPatch {
-	return []jsonpatch.JSONPatch{
-		{Operation: "add", Path: pointer.String(), Value: value},
-	}
-}
-
-func (maybeRevertHandler) Remove(pointer jsonpatch.JSONPointer, current any) []jsonpatch.JSONPatch {
-	// Only remove the value if it still matches the original expanded value.
-	// If the caller changed it after expansion, PatchExpanded skips this pair.
-	return []jsonpatch.JSONPatch{
-		{Operation: "test", Path: pointer.String(), Value: current},
-		{Operation: "remove", Path: pointer.String()},
-	}
-}
-
-func (maybeRevertHandler) Replace(pointer jsonpatch.JSONPointer, modified, current any) []jsonpatch.JSONPatch {
-	// Only replace the value if it still matches the original expanded value.
-	// If the caller changed it after expansion, PatchExpanded skips this pair.
-	return []jsonpatch.JSONPatch{
-		{Operation: "test", Path: pointer.String(), Value: current},
-		{Operation: "replace", Path: pointer.String(), Value: modified},
-	}
 }
